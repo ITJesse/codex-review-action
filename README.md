@@ -61,6 +61,7 @@ jobs:
 | --- | --- | --- | --- |
 | `api-key` | Yes | — | API key for OpenAI or a compatible Responses API proxy. |
 | `base-url` | No | `""` | Optional Responses API base URL (e.g. `https://proxy.example.com`). Empty uses OpenAI's default endpoint. |
+| `require-base-url` | No | `"false"` | Fail closed if `base-url` is empty (recommended when `api-key` is a proxy secret). |
 | `model` | No | `gpt-6.2-sol` | Codex model name. |
 | `effort` | No | `medium` | Reasoning effort (`low`, `medium`, `high`). |
 | `timeout-minutes` | No | `10` | Timeout in minutes for the Codex review run (`0` disables the timeout). |

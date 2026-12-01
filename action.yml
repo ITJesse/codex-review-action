@@ -8,6 +8,10 @@ inputs:
     description: "Optional Responses API base URL (e.g. vars.CLIPROXY_BASE_URL). Leave empty to use OpenAI's default endpoint."
     required: false
     default: ""
+  require-base-url:
+    description: "Fail closed if base-url is empty (recommended when api-key is a proxy secret that must never be sent to OpenAI's default endpoint)."
+    required: false
+    default: "false"
   model:
     description: "Codex model name."
     required: false
@@ -58,12 +62,17 @@ runs:
       env:
         HAS_SECRET: ${{ inputs['api-key'] != '' }}
         RAW_BASE_URL: ${{ inputs['base-url'] }}
+        REQUIRE_BASE_URL: ${{ inputs['require-base-url'] }}
         TIMEOUT_MINUTES: ${{ inputs['timeout-minutes'] }}
         INSTALL_BWRAP: ${{ inputs['install-bubblewrap'] }}
       run: |
         set -euo pipefail
         if [ "$HAS_SECRET" != "true" ]; then
           echo "::error::api-key is empty (fork PRs without secret access cannot pass codex-review)."
+          exit 1
+        fi
+        if [ "$REQUIRE_BASE_URL" = "true" ] && [ -z "$RAW_BASE_URL" ]; then
+          echo "::error::base-url is empty while require-base-url=true (refusing to send api-key to default OpenAI endpoint)."
           exit 1
         fi
         if ! [[ "$TIMEOUT_MINUTES" =~ ^[0-9]+$ ]]; then
@@ -252,19 +261,40 @@ runs:
         set -euo pipefail
         timeout_sec=$((TIMEOUT_MINUTES * 60))
         nohup bash -c '
-          sleep "$1"
+          set -euo pipefail
+          sleep_pid=""
+          cleanup() {
+            [ -n "$sleep_pid" ] && kill "$sleep_pid" 2>/dev/null || true
+            exit 0
+          }
+          trap cleanup TERM INT
+
+          sleep "$1" &
+          sleep_pid=$!
+          wait "$sleep_pid" || exit 0
+          sleep_pid=""
+
           touch "$2"
-          echo "[codex-review] Timeout reached after ${3}m; terminating Codex processes for $4"
+          echo "[codex-review] Timeout reached after ${3}m; terminating Codex process tree for $4"
+
+          kill_tree() {
+            local sig="$1" pid="$2" child
+            for child in $(pgrep -P "$pid" 2>/dev/null || true); do
+              kill_tree "$sig" "$child"
+            done
+            kill "-$sig" "$pid" 2>/dev/null || true
+          }
+
           pids=$(pgrep -f -- "$4" || true)
           for p in $pids; do
             [ "$p" = "$$" ] || [ "$p" = "$PPID" ] && continue
-            kill -TERM "$p" 2>/dev/null || true
+            kill_tree TERM "$p"
           done
           sleep 5
           pids=$(pgrep -f -- "$4" || true)
           for p in $pids; do
             [ "$p" = "$$" ] || [ "$p" = "$PPID" ] && continue
-            kill -KILL "$p" 2>/dev/null || true
+            kill_tree KILL "$p"
           done
         ' _ "$timeout_sec" "$RUNNER_TEMP/codex-timed-out" "$TIMEOUT_MINUTES" "$CODEX_HOME" \
           </dev/null >"$RUNNER_TEMP/codex-watchdog.log" 2>&1 &
@@ -295,8 +325,8 @@ runs:
         if [ -f "$RUNNER_TEMP/codex-watchdog.pid" ]; then
           wpid=$(cat "$RUNNER_TEMP/codex-watchdog.pid" 2>/dev/null || true)
           if [ -n "$wpid" ]; then
+            kill -TERM "$wpid" 2>/dev/null || true
             pkill -P "$wpid" 2>/dev/null || true
-            kill "$wpid" 2>/dev/null || true
           fi
           rm -f "$RUNNER_TEMP/codex-watchdog.pid"
         fi
@@ -336,7 +366,7 @@ runs:
           codex_failed=true
         fi
         codex_timed_out=false
-        if [ -f "$RUNNER_TEMP/codex-timed-out" ]; then
+        if [ "$CODEX_OUTCOME" != "success" ] && [ -f "$RUNNER_TEMP/codex-timed-out" ]; then
           codex_timed_out=true
         fi
         python3 "$ACTION_PATH/scripts/codex-pr-review.py" evaluate \

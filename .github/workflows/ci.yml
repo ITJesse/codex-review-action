@@ -1,0 +1,29 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Validate action.yml composite schema
+        run: |
+          ruby -ryaml -e '
+            doc = YAML.safe_load(File.read("action.yml"))
+            raise "not composite" unless doc.dig("runs", "using") == "composite"
+            doc["runs"]["steps"].each_with_index do |step, i|
+              raise "step[#{i}] must not set timeout-minutes" if step.key?("timeout-minutes")
+              if step.key?("run") && (step["shell"].nil? || step["shell"].empty?)
+                raise "step[#{i}] with run must set shell"
+              end
+            end
+            puts "action.yml validated: #{doc["runs"]["steps"].length} steps"
+          '

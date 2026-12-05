@@ -375,15 +375,16 @@ def cmd_prepare(ns: argparse.Namespace) -> int:
             "To prevent endless multi-round review churn while ensuring real blockers are never lost, "
             "follow these convergence rules strictly:",
             "1. Re-verify every previous P0/P1 finding: if an earlier P0/P1 finding is STILL unresolved "
-            "in code, passes the Strict PR Scope Boundary & Pre-Reporting Gate, AND has NOT been "
+            "in code, passes all 4 steps of the Strict PR Scope Boundary & Pre-Reporting Gate, AND has NOT been "
             "refuted with concrete technical/repository evidence in Collaborator Notes below, you MUST "
             "include that unresolved P0/P1 finding again in your JSON `findings` array so the merge "
-            "gate stays blocked; drop any prior finding that fails the scope gate (e.g. verified "
-            "pre-existing or outside this PR's boundary).",
+            "gate stays blocked; drop any prior finding (P0–P3) that fails the 4-step gate (e.g. verified "
+            "pre-existing, outside this PR's boundary, or lacking real-world impact) or was refuted/declined "
+            "with concrete evidence in Collaborator Notes.",
             f"2. Run `git diff {prev_reviewed_sha}..HEAD` to inspect what changed since that review "
-            f"(and `git diff {merge_base}` only for surrounding context). Only flag NEW blocking (P0/P1) "
-            "findings if they were introduced by the new changes since the previous review.",
-            "3. Do NOT invent new P0/P1 findings on unchanged code that was already present in the "
+            f"(and `git diff {merge_base}` only for surrounding context). Only flag NEW findings (across "
+            "all severities, P0–P3) if they were directly introduced by the new changes since the previous review.",
+            "3. Do NOT invent new findings (P0–P3) on unchanged code that was already present in the "
             "previous pass, and do NOT flip-flop against a design choice made to satisfy an earlier finding.",
             "",
             "~~~markdown",
@@ -413,12 +414,14 @@ def cmd_prepare(ns: argparse.Namespace) -> int:
         f"Run `git diff {merge_base}` (and `git log --oneline {merge_base}..HEAD`) to inspect the "
         f"changes relative to origin/{base_ref}. Set `review_completed` to `true` ONLY after "
         f"successfully reading the diff (never return a vacuous placeholder pass if a command "
-        f"failed). Strictly enforce the Strict PR Scope Boundary & Pre-Reporting Gate from the "
+        f"failed). Strictly enforce the 4-step Strict PR Scope Boundary & Pre-Reporting Gate from the "
         f"review guidelines across all severities (P0–P3): before reporting any finding, ask (1) "
         f"whether it is caused by the current PR's changes, (2) if yes, whether there is a "
-        f"deeper root cause, and (3) whether resolving it per Step 3 of the gate is within this "
-        f"PR's boundary—if step 1 or step 3 is no, reject and omit the finding. Provide "
-        f"prioritized, actionable findings matching the required JSON output schema.",
+        f"deeper root cause, (3) whether resolving it per Step 3 of the gate is within this "
+        f"PR's boundary, and (4) whether it has concrete, practical impact under the real runtime "
+        f"environment and established contracts—if step 1, step 3, or step 4 is no, reject and "
+        f"omit the finding completely (never downgrade speculative or defense-in-depth items into "
+        f"P2/P3). Provide prioritized, actionable findings matching the required JSON output schema.",
         "",
     ])
 

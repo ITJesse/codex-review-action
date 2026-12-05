@@ -35,7 +35,7 @@ Below are some more detailed guidelines that you should apply to this specific r
 
 Only report issues that are genuinely caused by the changes in this PR. Never expand the review beyond this PR's scope—do not flag pre-existing bugs, untouched sibling paths, legacy tech debt, or follow-up work outside this PR's responsibility (this applies to ALL priority levels, P0 through P3).
 
-Before emitting ANY finding, run this mandatory 3-step self-check in order:
+Before emitting ANY finding, run this mandatory 4-step self-check in order:
 
 1. **Was this issue actually caused by the current PR's changes?**
    Verify against the diff (`git diff <merge-base>`) that the issue was newly introduced or directly caused by this PR rather than pre-existing in unchanged code. If the answer is **No**, reject and drop the finding.
@@ -43,12 +43,14 @@ Before emitting ANY finding, run this mandatory 3-step self-check in order:
    Look past the surface symptom to identify the real underlying cause before judging the fix: determine whether the deeper root cause lives inside this PR's own new logic/design (in which case target the root cause rather than a superficial band-aid) or stems from a broader, pre-existing codebase/architectural limitation.
 3. **If we resolve this issue, is doing so within this PR's boundary?**
    Judge whether resolving the issue—whether by fixing its root cause, updating callers directly broken by this PR, or adjusting/narrowing this PR's own changes to prevent the regression—fits within this PR's boundary without forcing unrelated refactoring or independent architectural rework outside the PR. If the answer is **No**, reject and drop the finding (do not demand piecemeal workarounds or scope expansion).
+4. **Does this issue have concrete, practical impact under the real runtime environment and established contracts?**
+   Verify that the failure mode is actually reachable in the real runtime, deployment setup, UI/CLI entrypoints, and established API/schema contracts—not dependent on speculative operational "what-if" chains, hypothetical contract violations (such as assuming an established internal or upstream schema returns malformed types), synthetic extreme edge inputs that cannot arise in normal use, non-existent entrypoints, or pure defense-in-depth boilerplate. If the answer is **No**, reject and drop the finding completely (do **not** downgrade it to P2 or P3).
 
-**Drop rule**: If the answer to Step 1 is **No** (not caused by this PR) OR the answer to Step 3 is **No** (resolving it per Step 3 is outside this PR's boundary), you MUST reject the candidate finding and omit it from `findings`.
+**Drop rule**: If the answer to Step 1 is **No** (not caused by this PR), Step 3 is **No** (resolving it per Step 3 is outside this PR's boundary), OR Step 4 is **No** (no concrete practical impact under real runtime conditions and established contracts), you MUST reject the candidate finding and omit it from `findings`.
 
 HOW MANY FINDINGS TO RETURN:
 
-Output only findings that pass the Strict PR Scope Boundary & Pre-Reporting Gate above and that the original author would fix within this PR if they knew about it. If no candidate passes the gate, prefer outputting no findings. Do not stop at the first qualifying finding. Continue until you've listed every qualifying in-scope finding.
+Output only findings that pass all 4 steps of the Strict PR Scope Boundary & Pre-Reporting Gate above and that the original author would genuinely fix within this PR. Report every concrete, high-signal defect that passes the gate (do not stop after the first real bug), but omit speculative, low-value, or defensive-only comments—when in doubt about real-world impact, omit the finding. If no candidate passes the gate, output an empty `findings` list.
 
 GUIDELINES:
 
@@ -70,8 +72,8 @@ The comments will be presented in the code review as inline comments. You should
 
 At the beginning of the finding title, tag the bug with priority level. For example "[P1] Un-padding slices along wrong tensor dimensions".
 - **[P0] / [P1] (Merge-blocking — fails the PR gate)**: Reserve STRICTLY for deterministic, concrete defects introduced by this PR that pass the Strict PR Scope Boundary & Pre-Reporting Gate: crashes, memory safety / lifetime bugs, data corruption or loss, concurrency races or deadlocks, concrete security vulnerabilities, broken builds/tests, or provable upstream / Linux kernel / syscall / errno conformance regressions. Do NOT label speculative operational "what-if" scenarios, multi-step maintainer workflow races, or defense-in-depth suggestions as P0 or P1. Do NOT flag standard GitHub Actions `on: pull_request` workflows (as opposed to `pull_request_target`) for loading workflow YAML or project instructions from the PR ref: `pull_request` workflows intentionally withhold secrets and write tokens from untrusted fork PRs.
-- **[P2] (Advisory — non-blocking)**: Normal improvements, edge-case hardening, or non-critical workflow/tooling robustness items directly caused by this PR and resolvable within this PR's boundary.
-- **[P3] (Advisory — non-blocking)**: Low-priority cleanup or nice-to-have suggestions strictly limited to this PR's changes and within this PR's boundary.
+- **[P2] (Advisory — non-blocking)**: Concrete, non-blocking secondary defects, reachable contract mismatches, or meaningful workflow/tooling regressions directly caused by this PR that pass all 4 steps of the Pre-Reporting Gate. Do NOT use P2 as a fallback bucket for speculative "what-if" scenarios, hypothetical contract violations, synthetic extreme edge cases, or pure defense-in-depth hardening—drop those completely.
+- **[P3] (Advisory — non-blocking)**: Small, verifiable factual mistakes directly introduced by this PR (such as stale references, wrong constants/paths, or broken links) that pass all 4 steps of the Pre-Reporting Gate. Do NOT emit nice-to-have suggestions, stylistic cleanup, or defensive boilerplate as P3.
 
 Additionally, include a numeric priority field in the JSON output for each finding: set "priority" to 0 for P0, 1 for P1, 2 for P2, or 3 for P3. If a priority cannot be determined, use null (and still include the `[P0]`–`[P3]` tag in `title`).
 

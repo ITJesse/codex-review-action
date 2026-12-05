@@ -6,6 +6,7 @@ import os
 import pathlib
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPT_PATH = ROOT / "scripts" / "codex-pr-review.py"
@@ -139,6 +140,78 @@ class TestCodexPrReview(unittest.TestCase):
         schema = json.loads((ROOT / "codex" / "review-schema.json").read_text(encoding="utf-8"))
         self.assertEqual(schema["type"], "object")
         self.assertIn("findings", schema["properties"])
+
+    def test_guidelines_enforce_four_step_gate_and_reject_speculative_downgrades(self):
+        text = (ROOT / "codex" / "review-guidelines.md").read_text(encoding="utf-8")
+        self.assertIn("4-step self-check", text)
+        self.assertIn("concrete, practical impact", text)
+        self.assertIn("do **not** downgrade it to P2 or P3", text)
+        self.assertNotIn("Continue until you've listed every qualifying in-scope finding", text)
+        self.assertNotIn("edge-case hardening", text)
+
+    def test_prepare_prompt_includes_four_step_gate_and_p0_p3_convergence(self):
+        prev_body = (
+            "<!-- codex-pr-review -->\n"
+            "### ✅ Codex Review: Passed (1 non-blocking P2/P3) — `11111111`\n\n"
+            "**Model**: `gpt-6.2-sol` (`thinking: medium`) · **Commit**: `11111111` · "
+            "**Base**: `main` · **Merge-Base**: `22222222`\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            out_path = pathlib.Path(td) / "prompt.md"
+            ns = mod.argparse.Namespace(
+                guidelines=str(ROOT / "codex" / "review-guidelines.md"),
+                extra_guidelines="",
+                out=str(out_path),
+                repo="owner/repo",
+                pr="42",
+                base_ref="main",
+                merge_base="2222222222222222222222222222222222222222",
+                workspace=td,
+                sticky_marker="<!-- codex-pr-review -->",
+            )
+
+            def fake_gh_request(method, path, token, payload=None, **kwargs):
+                self.assertEqual(method, "GET")
+                self.assertEqual(path, "/repos/owner/repo/pulls/42")
+                return {
+                    "base": {"ref": "main"},
+                    "head": {"ref": "feat"},
+                    "title": "Demo PR",
+                    "body": "Body",
+                    "user": {"login": "dev"},
+                    "author_association": "OWNER",
+                }
+
+            def fake_gh_paginate(path, token):
+                if path.endswith("/issues/42/comments"):
+                    return [
+                        {
+                            "id": 1,
+                            "body": prev_body,
+                            "user": {"login": "github-actions[bot]"},
+                            "author_association": "NONE",
+                        }
+                    ]
+                return []
+
+            def fake_git_out(args, cwd):
+                if args[:2] == ["rev-parse", "--verify"]:
+                    target = args[2].split("^", 1)[0]
+                    return target.ljust(40, "0")
+                raise AssertionError(f"unexpected git args: {args}")
+
+            with (
+                mock.patch.object(mod, "gh_request", side_effect=fake_gh_request),
+                mock.patch.object(mod, "gh_paginate", side_effect=fake_gh_paginate),
+                mock.patch.object(mod, "git_out", side_effect=fake_git_out),
+            ):
+                rc = mod.cmd_prepare(ns)
+
+            self.assertEqual(rc, 0)
+            prompt = out_path.read_text(encoding="utf-8")
+            self.assertIn("4-step Strict PR Scope Boundary & Pre-Reporting Gate", prompt)
+            self.assertIn("Only flag NEW findings (across all severities, P0–P3)", prompt)
+            self.assertIn("Do NOT invent new findings (P0–P3) on unchanged code", prompt)
 
 
 if __name__ == "__main__":

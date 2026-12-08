@@ -80,6 +80,7 @@ Additionally, include a numeric priority field in the JSON output for each findi
 At the end of your findings, output an "overall correctness" verdict of whether or not the patch should be considered "correct".
 Correct implies that existing code and tests will not break, and the patch is free of bugs and other blocking issues.
 Ignore non-blocking issues such as style, formatting, typos, documentation, and other nits.
+Never set `overall_correctness` to `"patch is incorrect"` with an empty `findings` list (including when uninitialized `160000` submodule commits are absent from the offline checkout); base `overall_correctness` strictly on the inspectable parent-repository changes.
 
 FORMATTING GUIDELINES:
 The finding description should be one paragraph.
@@ -109,7 +110,7 @@ OUTPUT FORMAT:
 }
 ```
 
-* Set `review_completed` to `true` ONLY after you have successfully inspected `git diff` for this PR. If any tool or environment failure prevented reading the diff, you MUST set `review_completed` to `false`.
+* Set `review_completed` to `true` ONLY after you have successfully inspected `git diff` for this PR. If any tool or environment failure prevented reading the diff, you MUST set `review_completed` to `false`. Missing objects for uninitialized `160000` Git submodule gitlinks in an offline (`submodules: false`) checkout are an expected checkout boundary, NOT a diff-reading failure—do not attempt network commands or approval escalations to fetch them, and do not set `review_completed` to `false` solely because submodule commits are absent locally.
 
 * **Do not** wrap the JSON in markdown fences or extra prose.
 * The code_location field is required and must include absolute_file_path and line_range.

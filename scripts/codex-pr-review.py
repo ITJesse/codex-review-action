@@ -14,6 +14,7 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import math
 import os
@@ -38,6 +39,45 @@ PREV_SHA_RE = re.compile(r"\*\*Commit\*\*:\s*`([0-9a-f]{7,40})`")
 PREV_BASE_RE = re.compile(r"\*\*Base\*\*:\s*`([^`]+)`")
 PREV_MBASE_RE = re.compile(r"\*\*Merge-Base\*\*:\s*`([0-9a-f]{7,40})`")
 MAX_COMMENT_CHARS = 60000
+ZERO_OID = "0" * 40
+SKIP_HEADER_TOKEN = "Codex Review: Skipped"
+
+
+@dataclasses.dataclass(frozen=True)
+class GitlinkChange:
+    path: str
+    status: str
+    old_mode: str
+    new_mode: str
+    old_sha: str
+    new_sha: str
+    checkout_state: str  # "uninitialized" | "partial" | "full"
+
+
+@dataclasses.dataclass(frozen=True)
+class DiffSummary:
+    total_entries: int
+    parent_file_count: int
+    gitlinks: list[GitlinkChange]
+
+    @property
+    def incomplete_gitlinks(self) -> list[GitlinkChange]:
+        return [g for g in self.gitlinks if g.checkout_state != "full"]
+
+    @property
+    def is_uninitialized_submodule_update_only(self) -> bool:
+        return (
+            self.total_entries > 0
+            and self.parent_file_count == 0
+            and len(self.gitlinks) == self.total_entries
+            and all(
+                g.status == "M"
+                and g.old_mode == "160000"
+                and g.new_mode == "160000"
+                and g.checkout_state == "uninitialized"
+                for g in self.gitlinks
+            )
+        )
 
 
 def api_base() -> str:
@@ -103,6 +143,147 @@ def gh_paginate(path: str, token: str) -> list[dict]:
 
 def git_out(args: list[str], cwd: str) -> str:
     return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+
+def git_raw_diff(merge_base: str, workspace: str) -> bytes:
+    return subprocess.check_output(
+        ["git", "-c", "diff.renames=false", "diff", "--raw", "--no-renames", "-z", "--no-abbrev", merge_base, "HEAD"],
+        cwd=workspace,
+    )
+
+
+def check_submodule_checkout_state(workspace: str, rel_path: str, old_sha: str, new_sha: str) -> str:
+    """Return 'full', 'partial', or 'uninitialized' for a gitlink's local object availability."""
+    sub_dir = os.path.join(workspace, rel_path)
+    if not os.path.isdir(sub_dir) or not os.path.exists(os.path.join(sub_dir, ".git")):
+        return "uninitialized"
+    try:
+        real_sub = os.path.realpath(sub_dir)
+        env = dict(os.environ)
+        env["GIT_CEILING_DIRECTORIES"] = os.path.dirname(real_sub)
+        toplevel = subprocess.check_output(
+            ["git", "-C", sub_dir, "rev-parse", "--show-toplevel"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            env=env,
+        ).strip()
+        if os.path.realpath(toplevel) != real_sub:
+            return "uninitialized"
+    except (subprocess.CalledProcessError, OSError):
+        return "uninitialized"
+
+    required = [s for s in (old_sha, new_sha) if s and s != ZERO_OID]
+    if not required:
+        return "uninitialized"
+    present = 0
+    for sha in required:
+        rc = subprocess.run(
+            ["git", "-C", sub_dir, "cat-file", "-e", f"{sha}^{{commit}}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+        ).returncode
+        if rc == 0:
+            present += 1
+    if present == len(required):
+        return "full"
+    if present > 0:
+        return "partial"
+    return "uninitialized"
+
+
+def inspect_diff_gitlinks(workspace: str, merge_base: str) -> DiffSummary:
+    raw = git_raw_diff(merge_base, workspace)
+    if not raw:
+        return DiffSummary(total_entries=0, parent_file_count=0, gitlinks=[])
+    tokens = raw.split(b"\x00")
+    if tokens and tokens[-1] == b"":
+        tokens.pop()
+    idx = 0
+    total = 0
+    parent_files = 0
+    gitlinks: list[GitlinkChange] = []
+    while idx < len(tokens):
+        header = tokens[idx].decode("utf-8", "surrogateescape")
+        idx += 1
+        if not header.startswith(":"):
+            raise ValueError(f"Unexpected git diff --raw header: {header!r}")
+        parts = header[1:].split()
+        if len(parts) != 5:
+            raise ValueError(f"Unexpected git diff --raw header fields: {header!r}")
+        old_mode, new_mode, old_sha, new_sha, status = parts
+        if idx >= len(tokens):
+            raise ValueError(f"Missing path in git diff --raw output after {header!r}")
+        path = tokens[idx].decode("utf-8", "surrogateescape")
+        idx += 1
+        if status and status[0] in ("R", "C"):
+            if idx >= len(tokens):
+                raise ValueError(f"Missing target path in git diff --raw output after {header!r}")
+            path = tokens[idx].decode("utf-8", "surrogateescape")
+            idx += 1
+
+        total += 1
+        has_gitlink = old_mode == "160000" or new_mode == "160000"
+        has_non_gitlink = (
+            old_mode not in ("000000", "160000")
+            or new_mode not in ("000000", "160000")
+        )
+        if has_non_gitlink:
+            parent_files += 1
+        if has_gitlink:
+            check_old = old_sha if old_mode == "160000" else ""
+            check_new = new_sha if new_mode == "160000" else ""
+            state = check_submodule_checkout_state(workspace, path, check_old, check_new)
+            gitlinks.append(
+                GitlinkChange(
+                    path=path,
+                    status=status,
+                    old_mode=old_mode,
+                    new_mode=new_mode,
+                    old_sha=old_sha,
+                    new_sha=new_sha,
+                    checkout_state=state,
+                )
+            )
+    return DiffSummary(total_entries=total, parent_file_count=parent_files, gitlinks=gitlinks)
+
+
+def format_gitlink_bullet(g: GitlinkChange) -> str:
+    old_short = g.old_sha[:8] if g.old_sha and g.old_sha != ZERO_OID else ""
+    new_short = g.new_sha[:8] if g.new_sha and g.new_sha != ZERO_OID else ""
+    if g.old_mode == "160000" and g.new_mode == "160000":
+        rev_desc = f"`{old_short}` -> `{new_short}`"
+    elif g.new_mode == "160000":
+        rev_desc = f"added `{new_short}`"
+    elif g.old_mode == "160000":
+        rev_desc = f"removed `{old_short}`"
+    else:
+        rev_desc = f"`{old_short}` -> `{new_short}`"
+    state_note = (
+        "commits not present in local checkout (uninitialized)"
+        if g.checkout_state == "uninitialized"
+        else "shallow/partial local checkout (full commit range not present)"
+    )
+    return f"- `{g.path}` (`{g.status}`): {rev_desc} — {state_note}"
+
+
+def validate_skip_json(doc: object) -> str | None:
+    if not isinstance(doc, dict):
+        return "Skip metadata JSON must be an object."
+    if set(doc.keys()) != {"reason", "gitlinks"}:
+        return f"Skip metadata keys mismatch: got {sorted(doc.keys())}."
+    if doc.get("reason") != "submodule_only":
+        return f"Unsupported skip reason: {doc.get('reason')!r}."
+    gitlinks = doc.get("gitlinks")
+    if not isinstance(gitlinks, list) or not gitlinks:
+        return "Skip metadata `gitlinks` must be a non-empty array."
+    for i, item in enumerate(gitlinks):
+        if not isinstance(item, dict) or set(item.keys()) != {"path", "old_sha", "new_sha"}:
+            return f"Skip metadata gitlinks[{i}] keys mismatch."
+        for key in ("path", "old_sha", "new_sha"):
+            if not isinstance(item.get(key), str) or not item[key].strip():
+                return f"Skip metadata gitlinks[{i}].{key} must be a non-empty string."
+    return None
 
 
 def resolve_merge_base(explicit_mb: str, base_ref: str, workspace: str) -> str:
@@ -256,6 +437,46 @@ def cmd_prepare(ns: argparse.Namespace) -> int:
     token = os.environ.get("GH_TOKEN", "")
     workspace = os.path.abspath(ns.workspace)
     sticky_marker = resolve_sticky_marker(ns.sticky_marker)
+    skip_submodule_only = getattr(ns, "skip_submodule_only", "false") == "true"
+    skip_out = (getattr(ns, "skip_out", "") or "").strip()
+
+    explicit_base_ref = (ns.base_ref or os.environ.get("BASE_REF") or "").strip()
+    pr_info: dict | None = None
+    if not explicit_base_ref:
+        pr_info = gh_request("GET", f"/repos/{repo}/pulls/{pr}", token)
+        base_ref = pr_info["base"]["ref"]
+    else:
+        base_ref = explicit_base_ref
+
+    merge_base = resolve_merge_base(ns.merge_base, base_ref, workspace)
+    merge_base_short = merge_base[:8]
+    diff_summary = inspect_diff_gitlinks(workspace, merge_base)
+
+    if skip_submodule_only and diff_summary.is_uninitialized_submodule_update_only:
+        skip_payload = {
+            "reason": "submodule_only",
+            "gitlinks": [
+                {
+                    "path": g.path,
+                    "old_sha": g.old_sha,
+                    "new_sha": g.new_sha,
+                }
+                for g in diff_summary.gitlinks
+            ],
+        }
+        if skip_out:
+            skip_path = pathlib.Path(skip_out)
+            skip_path.parent.mkdir(parents=True, exist_ok=True)
+            skip_path.write_text(json.dumps(skip_payload, indent=2) + "\n", encoding="utf-8")
+        paths = ", ".join(g.path for g in diff_summary.gitlinks)
+        print(
+            f"Skipping Codex review: PR #{pr} only updates uninitialized submodule pointer(s) "
+            f"[{paths}] (merge_base={merge_base_short})"
+        )
+        return 0
+
+    if pr_info is None:
+        pr_info = gh_request("GET", f"/repos/{repo}/pulls/{pr}", token)
 
     guidelines = pathlib.Path(ns.guidelines).read_text(encoding="utf-8").rstrip()
     extra_guidelines = ""
@@ -264,16 +485,11 @@ def cmd_prepare(ns: argparse.Namespace) -> int:
         if extra_path.is_file():
             extra_guidelines = extra_path.read_text(encoding="utf-8").strip()
 
-    pr_info = gh_request("GET", f"/repos/{repo}/pulls/{pr}", token)
-    base_ref = ns.base_ref or os.environ.get("BASE_REF") or pr_info["base"]["ref"]
     head_ref = pr_info["head"]["ref"]
     title = (pr_info.get("title") or "").strip()
     body = (pr_info.get("body") or "").strip()
     pr_login = ((pr_info.get("user") or {}).get("login") or "")
     pr_assoc = pr_info.get("author_association") or ""
-
-    merge_base = resolve_merge_base(ns.merge_base, base_ref, workspace)
-    merge_base_short = merge_base[:8]
 
     issue_comments = gh_paginate(f"/repos/{repo}/issues/{pr}/comments", token)
     review_comments = gh_paginate(f"/repos/{repo}/pulls/{pr}/comments", token)
@@ -297,7 +513,12 @@ def cmd_prepare(ns: argparse.Namespace) -> int:
         assoc = c.get("author_association") or ""
         if login in BOT_LOGINS and cbody.startswith(sticky_marker):
             cleaned = cbody[len(sticky_marker):].strip()
-            if cleaned and "Codex Review Failed" not in cleaned and "*(Truncated to fit GitHub comment limit" not in cleaned:
+            if (
+                cleaned
+                and "Codex Review Failed" not in cleaned
+                and SKIP_HEADER_TOKEN not in cleaned
+                and "*(Truncated to fit GitHub comment limit" not in cleaned
+            ):
                 prev_sticky_body = cleaned
                 m_base = PREV_BASE_RE.search(cleaned)
                 prev_base_ref = m_base.group(1) if m_base else ""
@@ -365,6 +586,52 @@ def cmd_prepare(ns: argparse.Namespace) -> int:
         if body:
             sections.extend(["", "## PR Description (author metadata)", "", body[:6000]])
 
+    incomplete_gitlinks = diff_summary.incomplete_gitlinks
+    if incomplete_gitlinks:
+        if diff_summary.parent_file_count == 0:
+            scope_line = (
+                "This PR modifies only `160000` gitlink (submodule pointer) entries in the parent repository "
+                "(0 parent-repository files changed)."
+            )
+            parent_focus_line = (
+                "Review strictly what is visible in the parent repository diff (for example, pointer sanity "
+                "against PR metadata/conventions or any visible parent config/script incompatibilities)."
+            )
+        else:
+            scope_line = (
+                f"This PR modifies {diff_summary.parent_file_count} parent-repository file(s) alongside "
+                f"{len(incomplete_gitlinks)} submodule pointer(s) whose full commit history is not present locally."
+            )
+            parent_focus_line = (
+                "Review all changed parent-repository files thoroughly under the 4-step Pre-Reporting Gate, "
+                "and do NOT fabricate undefined-symbol or missing-file findings solely because an uninitialized "
+                "submodule directory is empty."
+            )
+        sections.extend([
+            "",
+            "## Submodule Pointer Changes (Offline / Uninitialized Checkout)",
+            "",
+            scope_line,
+            "",
+            *[format_gitlink_bullet(g) for g in incomplete_gitlinks],
+            "",
+            "Required handling for uninitialized/partial submodule gitlinks in this offline checkout:",
+            "- Missing submodule commits are an expected checkout/sandbox boundary (submodules are not fetched "
+            "and the sandbox has no network access)—they are NOT a tool or environment failure.",
+            "- Do NOT attempt network commands (`git ls-remote`, `git fetch`, `gh api`, `curl`) or approval "
+            "escalations to retrieve submodule commits.",
+            f"- {parent_focus_line}",
+            "- Set `review_completed` to `true` once you have successfully inspected the parent repository's "
+            f"`git diff {merge_base}` (and `git log --oneline {merge_base}..HEAD`). Reserve "
+            "`review_completed: false` strictly for actual tool/environment errors that prevent inspecting "
+            "the parent repository diff.",
+            "- Base `overall_correctness` strictly on the inspectable parent-repository changes: if no "
+            "blocking defect is found in the visible parent changes, return `\"patch is correct\"` with "
+            "`\"findings\": []` (never return `\"patch is incorrect\"` with empty `findings` solely because "
+            "submodule commits are unavailable), and briefly note in `overall_explanation` that uninitialized "
+            "submodule internals were outside this checkout's scope.",
+        ])
+
     same_base = prev_base_ref == base_ref and (not prev_merge_base or prev_merge_base == merge_base_short)
     if prev_sticky_body and same_base and prev_reviewed_sha:
         sections.extend([
@@ -430,7 +697,8 @@ def cmd_prepare(ns: argparse.Namespace) -> int:
     out_path.write_text("\n".join(sections), encoding="utf-8")
     print(
         f"Prepared Codex review prompt at {out_path} "
-        f"(merge_base={merge_base_short}, prev_sha={prev_reviewed_sha[:8] or '-'}, notes={len(notes)})"
+        f"(merge_base={merge_base_short}, prev_sha={prev_reviewed_sha[:8] or '-'}, "
+        f"notes={len(notes)}, incomplete_gitlinks={len(incomplete_gitlinks)})"
     )
     return 0
 
@@ -541,17 +809,54 @@ def render_markdown(
     error_msg: str | None,
     workspace: str,
     run_url: str,
+    skip_info: dict | None = None,
 ) -> tuple[str, int]:
     short_sha = head_sha[:8] if head_sha else "-"
     short_mb = merge_base[:8] if merge_base else ""
     server = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
 
-    if error_msg or data is None:
+    if error_msg:
         lines = [
             f"### ❌ Codex Review Failed (`{short_sha}`)",
             "",
             f"- **Model**: `{model}` (`thinking: {effort}`)",
-            f"- **Error**: {error_msg or 'No structured output produced'}",
+            f"- **Error**: {error_msg}",
+        ]
+        if run_url:
+            lines.append(f"- **Run**: [View workflow logs]({run_url})")
+        return "\n".join(lines) + "\n", 1
+
+    if skip_info is not None:
+        header = f"### ✅ {SKIP_HEADER_TOKEN} (submodule pointer update only) — `{short_sha}`"
+        meta = (
+            f"**Commit**: `{short_sha}`"
+            + (f" · **Base**: `{base_ref}`" if base_ref else "")
+            + (f" · **Merge-Base**: `{short_mb}`" if short_mb else "")
+            + (" · **Trigger**: `workflow_dispatch` (advisory; rerun `pull_request` check to update merge gate)" if event_name == "workflow_dispatch" else "")
+            + (f" · [Workflow Run]({run_url})" if run_url else "")
+        )
+        lines = [
+            header,
+            "",
+            meta,
+            "",
+            "This PR only updates uninitialized Git submodule pointer(s) with no parent-repository file changes, "
+            "so the offline Codex review was skipped. Submodule internals are reviewed in their own repositories "
+            "and integration is verified by parent build CI.",
+            "",
+            "#### Submodule Pointer Updates",
+            "",
+        ]
+        for item in skip_info["gitlinks"]:
+            lines.append(f"- `{item['path']}`: `{item['old_sha'][:8]}` → `{item['new_sha'][:8]}`")
+        return "\n".join(lines) + "\n", 0
+
+    if data is None:
+        lines = [
+            f"### ❌ Codex Review Failed (`{short_sha}`)",
+            "",
+            f"- **Model**: `{model}` (`thinking: {effort}`)",
+            "- **Error**: No structured output produced",
         ]
         if run_url:
             lines.append(f"- **Run**: [View workflow logs]({run_url})")
@@ -637,10 +942,33 @@ def cmd_evaluate(ns: argparse.Namespace) -> int:
             merge_base = ""
 
     review_path = pathlib.Path(ns.review_json)
+    review_skipped = getattr(ns, "review_skipped", "false") == "true"
+    skip_json_arg = (getattr(ns, "skip_json", "") or "").strip()
     data: dict | None = None
+    skip_info: dict | None = None
     error_msg: str | None = None
     if ns.prep_failed == "true":
         error_msg = "Failed to prepare Codex review prompt (check Prepare review prompt step logs)."
+    elif review_skipped:
+        if ns.tree_dirty == "true":
+            error_msg = "Working tree was modified during review preparation."
+        elif not skip_json_arg:
+            error_msg = "Codex review was marked skipped without skip metadata."
+        else:
+            skip_path = pathlib.Path(skip_json_arg)
+            if not skip_path.is_file() or skip_path.stat().st_size == 0:
+                error_msg = f"Skip metadata file `{skip_path}` was not produced."
+            else:
+                try:
+                    parsed_skip = json.loads(skip_path.read_text(encoding="utf-8", errors="replace"))
+                except (json.JSONDecodeError, ValueError) as e:
+                    error_msg = f"Failed to parse skip metadata JSON: {e}"
+                else:
+                    skip_err = validate_skip_json(parsed_skip)
+                    if skip_err:
+                        error_msg = f"Skip metadata failed validation: {skip_err}"
+                    else:
+                        skip_info = parsed_skip
     elif ns.codex_timed_out == "true":
         tm = (ns.timeout_minutes or "").strip()
         suffix = f" after {tm} minute(s)" if tm else ""
@@ -679,6 +1007,7 @@ def cmd_evaluate(ns: argparse.Namespace) -> int:
         error_msg=error_msg,
         workspace=workspace,
         run_url=run_url,
+        skip_info=skip_info,
     )
 
     print(f"Codex review evaluated for {head_sha[:8] or '-'}: rc={rc}")
@@ -690,7 +1019,12 @@ def cmd_evaluate(ns: argparse.Namespace) -> int:
     if repo and pr and token:
         try:
             _, existing_body = find_bot_sticky_comment(repo, pr, token, sticky_marker)
-            if error_msg and existing_body and "Codex Review Failed" not in existing_body:
+            if (
+                error_msg
+                and existing_body
+                and "Codex Review Failed" not in existing_body
+                and SKIP_HEADER_TOKEN not in existing_body
+            ):
                 print("Preserving prior completed sticky comment across infra/validation error (see Job Summary).")
             else:
                 upsert_sticky_comment(repo, pr, head_sha, base_ref, token, md, sticky_marker)
@@ -716,6 +1050,8 @@ def main() -> int:
     p_prep.add_argument("--merge-base", default="")
     p_prep.add_argument("--workspace", default=".")
     p_prep.add_argument("--sticky-marker", default="")
+    p_prep.add_argument("--skip-submodule-only", default="false")
+    p_prep.add_argument("--skip-out", default="")
 
     p_eval = sub.add_parser("evaluate")
     p_eval.add_argument("--review-json", required=True)
@@ -733,6 +1069,8 @@ def main() -> int:
     p_eval.add_argument("--codex-failed", default="false")
     p_eval.add_argument("--codex-timed-out", default="false")
     p_eval.add_argument("--timeout-minutes", default="")
+    p_eval.add_argument("--review-skipped", default="false")
+    p_eval.add_argument("--skip-json", default="")
 
     ns = ap.parse_args()
     if ns.cmd == "prepare":

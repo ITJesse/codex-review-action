@@ -52,6 +52,10 @@ inputs:
     description: "Automatically perform a shallow checkout of the repository before fetching PR refs."
     required: false
     default: "true"
+  skip-submodule-only:
+    description: "Skip invoking Codex and pass when the PR diff only updates existing uninitialized gitlink (submodule) pointers."
+    required: false
+    default: "true"
 
 runs:
   using: "composite"
@@ -65,6 +69,7 @@ runs:
         REQUIRE_BASE_URL: ${{ inputs['require-base-url'] }}
         TIMEOUT_MINUTES: ${{ inputs['timeout-minutes'] }}
         INSTALL_BWRAP: ${{ inputs['install-bubblewrap'] }}
+        SKIP_SUBMODULE_ONLY: ${{ inputs['skip-submodule-only'] }}
       run: |
         set -euo pipefail
         if [ "$HAS_SECRET" != "true" ]; then
@@ -77,6 +82,10 @@ runs:
         fi
         if ! [[ "$TIMEOUT_MINUTES" =~ ^[0-9]+$ ]]; then
           echo "::error::timeout-minutes must be a non-negative integer, got '$TIMEOUT_MINUTES'."
+          exit 1
+        fi
+        if [ "$SKIP_SUBMODULE_ONLY" != "true" ] && [ "$SKIP_SUBMODULE_ONLY" != "false" ]; then
+          echo "::error::skip-submodule-only must be 'true' or 'false', got '$SKIP_SUBMODULE_ONLY'."
           exit 1
         fi
 
@@ -231,12 +240,13 @@ runs:
         MERGE_BASE: ${{ steps.refs.outputs.merge_base }}
         EXTRA_FILE: ${{ steps.refs.outputs.extra_file }}
         STICKY_MARKER: ${{ inputs['sticky-marker'] }}
+        SKIP_SUBMODULE_ONLY: ${{ inputs['skip-submodule-only'] }}
         ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
         codex_home=$(mktemp -d "$RUNNER_TEMP/codex-home.XXXXXX")
         echo "codex_home=$codex_home" >> "$GITHUB_OUTPUT"
-        rm -f "$RUNNER_TEMP/codex-review.json" "$RUNNER_TEMP/codex-timed-out" "$RUNNER_TEMP/codex-watchdog.pid"
+        rm -f "$RUNNER_TEMP/codex-review.json" "$RUNNER_TEMP/codex-skip.json" "$RUNNER_TEMP/codex-timed-out" "$RUNNER_TEMP/codex-watchdog.pid"
 
         args=(
           prepare
@@ -244,15 +254,22 @@ runs:
           --base-ref "$BASE_REF"
           --merge-base "$MERGE_BASE"
           --sticky-marker "$STICKY_MARKER"
+          --skip-submodule-only "$SKIP_SUBMODULE_ONLY"
+          --skip-out "$RUNNER_TEMP/codex-skip.json"
           --out "$RUNNER_TEMP/codex-prompt.md"
         )
         if [ -n "$EXTRA_FILE" ]; then
           args+=(--extra-guidelines "$EXTRA_FILE")
         fi
         python3 "$ACTION_PATH/scripts/codex-pr-review.py" "${args[@]}"
+        if [ -f "$RUNNER_TEMP/codex-skip.json" ]; then
+          echo "skip_review=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "skip_review=false" >> "$GITHUB_OUTPUT"
+        fi
 
     - name: Start timeout watchdog
-      if: ${{ steps.prep.outcome == 'success' && inputs['timeout-minutes'] != '0' }}
+      if: ${{ steps.prep.outcome == 'success' && steps.prep.outputs.skip_review != 'true' && inputs['timeout-minutes'] != '0' }}
       shell: bash
       env:
         TIMEOUT_MINUTES: ${{ inputs['timeout-minutes'] }}
@@ -302,7 +319,7 @@ runs:
 
     - name: Run Codex review
       id: codex
-      if: ${{ steps.prep.outcome == 'success' }}
+      if: ${{ steps.prep.outcome == 'success' && steps.prep.outputs.skip_review != 'true' }}
       continue-on-error: true
       uses: openai/codex-action@v1
       with:
@@ -344,6 +361,7 @@ runs:
         HEAD_SHA: ${{ steps.refs.outputs.head_sha }}
         MERGE_BASE: ${{ steps.refs.outputs.merge_base }}
         PREP_OUTCOME: ${{ steps.prep.outcome }}
+        SKIP_REVIEW: ${{ steps.prep.outputs.skip_review }}
         CODEX_OUTCOME: ${{ steps.codex.outcome }}
         CODEX_MODEL: ${{ inputs.model }}
         CODEX_EFFORT: ${{ inputs.effort }}
@@ -351,6 +369,7 @@ runs:
         STICKY_MARKER: ${{ inputs['sticky-marker'] }}
         ACTION_PATH: ${{ github.action_path }}
         OUT_FILE: ${{ runner.temp }}/codex-review.json
+        SKIP_FILE: ${{ runner.temp }}/codex-skip.json
       run: |
         set -euo pipefail
         tree_dirty=false
@@ -361,16 +380,22 @@ runs:
         if [ "$PREP_OUTCOME" != "success" ]; then
           prep_failed=true
         fi
+        review_skipped=false
+        if [ "$prep_failed" != "true" ] && [ "$SKIP_REVIEW" = "true" ]; then
+          review_skipped=true
+        fi
         codex_failed=false
-        if [ "$CODEX_OUTCOME" != "success" ]; then
+        if [ "$review_skipped" != "true" ] && [ "$CODEX_OUTCOME" != "success" ]; then
           codex_failed=true
         fi
         codex_timed_out=false
-        if [ "$CODEX_OUTCOME" != "success" ] && [ -f "$RUNNER_TEMP/codex-timed-out" ]; then
+        if [ "$review_skipped" != "true" ] && [ "$CODEX_OUTCOME" != "success" ] && [ -f "$RUNNER_TEMP/codex-timed-out" ]; then
           codex_timed_out=true
         fi
         python3 "$ACTION_PATH/scripts/codex-pr-review.py" evaluate \
           --review-json "$OUT_FILE" \
+          --review-skipped "$review_skipped" \
+          --skip-json "$SKIP_FILE" \
           --base-ref "$BASE_REF" \
           --merge-base "$MERGE_BASE" \
           --sticky-marker "$STICKY_MARKER" \

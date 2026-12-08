@@ -72,6 +72,7 @@ jobs:
 | `codex-args` | No | `'["--ephemeral", "-c", "project_doc_max_bytes=131072"]'` | Extra arguments forwarded to `openai/codex-action`. |
 | `install-bubblewrap` | No | `"true"` | Install `bubblewrap` if missing and configure Linux userns sysctls for read-only sandboxing. |
 | `checkout` | No | `"true"` | Perform a shallow checkout automatically before fetching PR refs. |
+| `skip-submodule-only` | No | `"true"` | Skip invoking Codex and pass when the PR diff only updates existing uninitialized gitlink (submodule) pointers. |
 
 ## Updating Rules Across All Repositories
 

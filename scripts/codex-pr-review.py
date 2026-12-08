@@ -14,7 +14,6 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
-import dataclasses
 import json
 import math
 import os
@@ -23,6 +22,7 @@ import re
 import subprocess
 import sys
 import time
+import typing
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -43,8 +43,7 @@ ZERO_OID = "0" * 40
 SKIP_HEADER_TOKEN = "Codex Review: Skipped"
 
 
-@dataclasses.dataclass(frozen=True)
-class GitlinkChange:
+class GitlinkChange(typing.NamedTuple):
     path: str
     status: str
     old_mode: str
@@ -54,8 +53,7 @@ class GitlinkChange:
     checkout_state: str  # "uninitialized" | "partial" | "full"
 
 
-@dataclasses.dataclass(frozen=True)
-class DiffSummary:
+class DiffSummary(typing.NamedTuple):
     total_entries: int
     parent_file_count: int
     gitlinks: list[GitlinkChange]

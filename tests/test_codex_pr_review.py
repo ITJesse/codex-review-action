@@ -6,6 +6,7 @@ import os
 import pathlib
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -16,6 +17,7 @@ SCRIPT_PATH = ROOT / "scripts" / "codex-pr-review.py"
 spec = importlib.util.spec_from_file_location("codex_pr_review", SCRIPT_PATH)
 assert spec is not None and spec.loader is not None
 mod = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = mod
 spec.loader.exec_module(mod)
 
 
